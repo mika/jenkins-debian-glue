@@ -447,6 +447,40 @@ cowbuilder_init() {
 }
 
 
+# print the values of all Architecture fields from the given debian/control
+# file, whitespace separated (e.g. "all amd64 arm64 linux-any")
+control_architectures() {
+  awk '
+    /^#/ { next }
+    /^Architecture:/ { infield = 1; sub(/^Architecture:/, ""); print; next }
+    /^[ \t]/ && infield { print; next }
+    { infield = 0 }
+  ' "$1" | tr -s ' \t\n' ' ' | sed 's/^ //; s/ $//'
+}
+
+# return success if the given list of architectures contains "all"
+has_arch_all() {
+  local arch
+  for arch in $1 ; do
+    [ "$arch" = "all" ] && return 0
+  done
+  return 1
+}
+
+# return success if any entry (including wildcards like "any", "linux-any"
+# or "any-arm") of the given list of architectures matches the given
+# architecture, ignoring "all"
+has_matching_arch() {
+  local arch
+  for arch in $1 ; do
+    [ "$arch" = "all" ] && continue
+    if dpkg-architecture -a"$2" -i"$arch" >/dev/null 2>&1 ; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 identify_build_type() {
   if [ -n "${DEBBUILDOPTS:-}" ] ; then
     echo "*** Using provided ${DEBBUILDOPTS} as DEBBUILDOPTS ***"
@@ -526,9 +560,15 @@ identify_build_type() {
       local control_file=$(tar atf "$file" 2>/dev/null | grep -E '^([^/]+/)?debian/control$')
       tar axf "$file" "$control_file" || bailout 1 "Error while looking at debian/control in source archive."
 
-      if grep -q '^Architecture: all' "$control_file" ; then
-        if grep -q '^Architecture: .*any' "$control_file" ; then
-          echo "*** Package provides arch 'all' + 'any', enabling -B buildoption for this architecture. ***"
+      # all values of the Architecture fields of debian/control (handles
+      # multiple architectures per field and continuation lines)
+      local control_archs
+      control_archs=$(control_architectures "$control_file")
+      echo "*** Architectures listed in debian/control: ${control_archs} ***"
+
+      if has_arch_all "${control_archs}" ; then
+        if has_matching_arch "${control_archs}" "${architecture}" ; then
+          echo "*** Package provides arch 'all' + packages for architecture '${architecture}', enabling -B buildoption for this architecture. ***"
           # -B -> binary-only build, limited to architecture dependent packages
           DEBBUILDOPTS="-B"
 
@@ -536,8 +576,10 @@ identify_build_type() {
           echo "*** Setting SKIP_SOURCE_REMOVAL=$SKIP_SOURCE_REMOVAL to skip source removal in binary only build ***"
           break
         else
-          # only "Architecture: all", so no arch specific packages since
+          # only "Architecture: all" packages, or arch specific packages
+          # which don't match $architecture, so nothing to build since
           # we aren't building for $MAIN_ARCHITECTURE
+          echo "*** Package provides no binary packages for architecture '${architecture}', skipping arch build. ***"
           SKIP_ARCH_BUILD=true
           break
         fi
